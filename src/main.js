@@ -454,7 +454,7 @@ function renderTitle() {
           </div>
           <div class="specimen-row">
             ${['1', 'x', 'x^{2}'].map((t) => `<span class="chip">${tex(t)}</span>`).join('')}
-            <span class="specimen-op">${tex('\\xrightarrow{\\nabla}')}</span>
+            <span class="specimen-op">${tex('\\overset{\\nabla}{\\longrightarrow}')}</span>
             <span class="chip muted">${tex('0')}</span>
             <span class="specimen-note">${tex('\nabla(x^{2}) = 2x')}</span>
           </div>
@@ -763,6 +763,13 @@ function rulesModal() {
           ['\\log', '基底の対数'],
         ].map(([m, d]) => `<div class="oprow"><span class="m">${tex(m)}</span><span class="d">${d}</span></div>`).join('')}
       </div>
+
+      <h4>本作での補足</h4>
+      <ul>
+        <li>線形従属が生じたときは、重複した側の基底を自動的に除去します（どちらを残すかは選べません）。</li>
+        <li>カードの枚数は PDF に記載がないため、本作独自の構成（全 61 枚）です。</li>
+        <li>手札は毎手 7 枚まで補充され、使った枚数だけ山札から引きます。</li>
+      </ul>
 
       <h4>勝敗</h4>
       <p>相手の場を 0 次元にした者が勝ち。山札が尽きた時点で決着がついていなければ、次元の大きい者の勝ち。
