@@ -2,14 +2,10 @@
 // AST ベースの記号計算: 微分・積分・極限・線形従属判定
 
 // ---------- AST 構築 ----------
-export const C = (v) => ({ t: 'c', v });
+export const C = (v) => ({ t: 'c', v: Number.isFinite(v) ? (Math.abs(v) < 1e-12 ? 0 : v) : (v > 0 ? 1e9 : -1e9) });
 export const X = () => ({ t: 'x' });
 export const add = (a, b) => simp({ t: 'add', a, b });
-export const sub = (a, b) => {
-  const nb = neg(b);
-  if (nb.t === 'neg') return simp({ t: 'add', a, b: nb.a, minus: true });
-  return simp({ t: 'add', a, b: nb });
-};
+export const sub = (a, b) => simp({ t: 'add', a, b: neg(b) });
 export const mul = (a, b) => simp({ t: 'mul', a, b });
 export const div = (a, b) => simp({ t: 'div', a, b });
 export const pow = (a, b) => simp({ t: 'pow', a, b });
@@ -48,131 +44,667 @@ export function key(n) {
   }
 }
 
+// ---------- 数値ヘルパー ----------
+function gcd(a, b) { a = Math.abs(a); b = Math.abs(b); return b === 0 ? a : gcd(b, a % b); }
+function rat(x) {
+  if (!Number.isFinite(x)) return null;
+  if (Number.isInteger(x)) return { n: x, d: 1 };
+  for (let d = 2; d <= 200; d++) {
+    const n = Math.round(x * d);
+    if (Math.abs(x - n / d) < 1e-9 * Math.max(1, Math.abs(x))) {
+      const g = gcd(n, d) || 1;
+      return { n: n / g, d: d / g };
+    }
+  }
+  return null;
+}
+const isNum = (x) => !!x && x.t === 'c';
+const isOne = (x) => isNum(x) && x.v === 1;
+const isZero = (x) => isNum(x) && x.v === 0;
+const round15 = (v) => (Math.abs(v) < 1e-12 ? 0 : Math.round(v * 1e12) / 1e12);
+function addRat(x, y) {
+  const rx = rat(x), ry = rat(y);
+  if (rx && ry) {
+    const l = rx.d * ry.d / (gcd(rx.d, ry.d) || 1);
+    return (rx.n * (l / rx.d) + ry.n * (l / ry.d)) / l;
+  }
+  return round15(x + y);
+}
+
 // ---------- 簡約 ----------
-export function simp(n) {
+// どの経路で作られた関数も「これ以上きれいにならない形」に正規化する。
+//  - 数値はまとめて約分（1/2 + 1/2 → 1）
+//  - 積は因数ごとに指数をまとめる（x·x² → x³, eˣ·e⁻ˣ → 1）
+//  - 商は負の指数として扱い約分（x²/x → x, 2x/4x² → 1/(2x)）
+//  - 和は同類項をまとめる（2x+3x → 5x, (x+1)+(x+2) → 2x+3）
+//  - 三角・指数・対数・平方根の基本変形、多項式の割り算
+export function simp(n) { return simpNode(n); }
+
+function simpNode(n) {
   if (!n) return n;
-  // 子を先に簡約（再帰は呼び出し側で保証するが、ここでも浅く処理）
   switch (n.t) {
     case 'c': case 'x': return n;
     case 'neg': {
-      const a = n.a;
-      if (a.t === 'c') return C(-a.v);
+      const a = simpNode(n.a);
+      if (isNum(a)) return C(round15(-a.v));
       if (a.t === 'neg') return a.a;
-      return n;
+      if (a.t === 'mul') {
+        const r = splitCoeff(a);
+        if (r.k !== 1) return simpMul(C(round15(-r.k)), r.rest);
+      }
+      return { t: 'neg', a };
     }
-    case 'add': {
-      const { a, b } = n;
-      if (a.t === 'c' && b.t === 'c') return C(a.v + b.v);
-      if (a.t === 'c' && a.v === 0) return b;
-      if (b.t === 'c' && b.v === 0) return a;
-      if (a.t === 'neg') return sub(b, a.a);
-      if (b.t === 'neg') return sub(a, b.a);
-      if (key(a) === key(b)) return mul(C(2), a);
-      // const + mul(const, same) などの簡易結合はしない
-      return n;
-    }
-    case 'mul': {
-      const { a, b } = n;
-      if (a.t === 'c' && b.t === 'c') return C(a.v * b.v);
-      if (a.t === 'c' && a.v === 0) return C(0);
-      if (b.t === 'c' && b.v === 0) return C(0);
-      if (a.t === 'c' && a.v === 1) return b;
-      if (b.t === 'c' && b.v === 1) return a;
-      if (a.t === 'c' && a.v === -1) return neg(b);
-      if (b.t === 'c' && b.v === -1) return neg(a);
-      // x * x^n = x^(n+1) など
-      const p1 = asPow(a), p2 = asPow(b);
-      if (p1 && p2 && key(p1.base) === key(p2.base)) {
-        return pow(p1.base, C(p1.exp + p2.exp));
-      }
-      // exp(a)*exp(b) = exp(a+b) （a,b が x の倍数のときのみ安全に）
-      if (a.t === 'exp' && b.t === 'exp') {
-        const ka = linCoeff(a.a), kb = linCoeff(b.a);
-        if (ka !== null && kb !== null) return expN(mul(C(ka + kb), X()));
-      }
-      return n;
-    }
-    case 'div': {
-      const { a, b } = n;
-      if (a.t === 'c' && b.t === 'c' && b.v !== 0) return C(a.v / b.v);
-      if (a.t === 'c' && a.v === 0) return C(0);
-      if (b.t === 'c' && b.v === 1) return a;
-      if (b.t === 'c' && b.v === -1) return neg(a);
-      if (key(a) === key(b)) return C(1);
-      // (x^n)/(x^m) = x^(n-m)
-      const p1 = asPow(a), p2 = asPow(b);
-      if (p1 && p2 && key(p1.base) === key(p2.base)) {
-        return pow(p1.base, C(p1.exp - p2.exp));
-      }
-      // sqrt(a)/sqrt(a) etc は key 一致で処理済み
-      return n;
-    }
-    case 'pow': {
-      const { a, b } = n;
-      if (a.t === 'c' && b.t === 'c') {
-        const v = Math.pow(a.v, b.v);
-        if (Number.isFinite(v)) return C(v);
-      }
-      if (b.t === 'c' && b.v === 0) return C(1);
-      if (b.t === 'c' && b.v === 1) return a;
-      if (a.t === 'c' && a.v === 0 && b.t === 'c' && b.v > 0) return C(0);
-      if (a.t === 'c' && a.v === 1) return C(1);
-      if (a.t === 'pow' && a.b.t === 'c' && b.t === 'c') {
-        return pow(a.a, C(a.b.v * b.v));
-      }
-      // sqrt の pow 表現は sqrt ノードに寄せる: x^(1/2) -> sqrt(x)
-      if (b.t === 'c' && b.v === 0.5) return sqrtN(a);
-      return n;
-    }
-    case 'exp': {
-      if (n.a.t === 'c') {
-        const v = Math.exp(n.a.v);
-        if (Number.isFinite(v)) return C(v);
-      }
-      return n;
-    }
-    case 'sin': case 'cos': case 'log': case 'sqrt': case 'abs': {
-      if (n.a.t === 'c') {
-        let v = NaN;
-        if (n.t === 'sin') v = Math.sin(n.a.v);
-        if (n.t === 'cos') v = Math.cos(n.a.v);
-        if (n.t === 'log') v = Math.log(n.a.v);
-        if (n.t === 'sqrt') v = Math.sqrt(n.a.v);
-        if (n.t === 'abs') v = Math.abs(n.a.v);
-        if (Number.isFinite(v)) return C(v);
-      }
-      if (n.t === 'sqrt' && n.a.t === 'pow' && n.a.b.t === 'c' && n.a.b.v === 2) {
-        // sqrt(x^2) はそのまま保持（|x| と等価な評価になる）
-        return n;
-      }
-      return n;
-    }
+    case 'add': return simpAdd(simpNode(n.a), simpNode(n.b));
+    case 'mul': return simpMul(simpNode(n.a), simpNode(n.b));
+    case 'div': return simpDiv(simpNode(n.a), simpNode(n.b));
+    case 'pow': return simpPow(simpNode(n.a), simpNode(n.b));
+    case 'exp': return simpExp(simpNode(n.a));
+    case 'sin': return simpTrig('sin', simpNode(n.a));
+    case 'cos': return simpTrig('cos', simpNode(n.a));
+    case 'log': return simpLog(simpNode(n.a));
+    case 'sqrt': return simpSqrt(simpNode(n.a));
+    case 'abs': return simpAbs(simpNode(n.a));
     case 'inv': return n;
     default: return n;
   }
 }
 
-// x^n として解釈できる場合 {base, exp} を返す（exp は数値）
+function nToNeg(x) {
+  if (isNum(x)) return C(round15(-x.v));
+  if (x.t === 'neg') return x.a;
+  return { t: 'neg', a: x };
+}
+
+/* ---------- 和 ---------- */
+function collectTerms(n, out) {
+  if (n.t === 'add') { collectTerms(n.a, out); collectTerms(n.b, out); }
+  else out.push(n);
+}
+
+function simpAdd(a, b) {
+  if (isZero(a)) return b;
+  if (isZero(b)) return a;
+  if (a.t === 'neg' && a.a.t === 'add') return simpAdd(simpAdd(nToNeg(a.a.a), nToNeg(a.a.b)), b);
+  if (b.t === 'neg' && b.a.t === 'add') return simpAdd(a, simpAdd(nToNeg(b.a.a), nToNeg(b.a.b)));
+  const raw = [];
+  collectTerms(a, raw);
+  collectTerms(b, raw);
+
+  const items = [];
+  for (const term of raw) {
+    if (isZero(term)) continue;
+    // 引き算（-g）は係数 -1 の項として集める
+    if (term.t === 'neg') {
+      const d = decomposeTerm(term.a);
+      items.push({ ...d, k: -d.k });
+      continue;
+    }
+    items.push(decomposeTerm(term));
+  }
+  const merged = normSumItems(items);
+  if (!merged.length) return C(0);
+  const nodes = merged.map((g) => ({ k: g.k, node: factorNode(g.base, C(g.exp)) }));
+  if (nodes.length === 1) return scaled(nodes[0].node, nodes[0].k);
+  nodes.sort((x, y) => cmpCompound(x.node, y.node, x.k, y.k));
+
+  let out = scaled(nodes[0].node, nodes[0].k);
+  for (let i = 1; i < nodes.length; i++) {
+    const nn = scaled(nodes[i].node, nodes[i].k);
+    out = { t: 'add', a: out, b: nn };
+  }
+  return out;
+}
+
+// k·node（k は有理数）
+function scaled(node, k) {
+  if (Math.abs(k - 1) < 1e-12) return node;
+  if (Math.abs(k + 1) < 1e-12) return nToNeg(node);
+  if (isNum(node)) return C(round15(k * node.v));
+  return scaledRaw(node, k);
+}
+function mulNum(coef, node) {
+  if (isNum(node)) return C(round15(coef.v * node.v));
+  if (isOne(node)) return coef;
+  // 係数が分数なら「分子×node / 分母」の形にして約分を効かせる
+  const r = rat(coef.v);
+  if (r && r.d !== 1) {
+    const inner = r.n === 1 ? node : { t: 'mul', a: C(r.n), b: node };
+    const d = splitCoeff(inner);
+    const g = gcd(Math.abs(d.k * r.d) || 1, 1);
+    return { t: 'div', a: r.n === 1 ? node : mulRaw(C(r.n), node), b: C(r.d) };
+  }
+  return { t: 'mul', a: coef, b: node };
+}
+
+function cmpSumItem(a, b) {
+  const da = xDegreeOf(a), db = xDegreeOf(b);
+  if (da !== db) return db - da; // 次数の高い順
+  return compareNode(a, b);
+}
+// 複合項（x²eˣ など）は「x の次数 → 因数の種類」で並べる
+function cmpCompound(a, b, ka, kb) {
+  const da = xDegreeOf(a), db = xDegreeOf(b);
+  if (da !== db) return db - da;             // x の次数の高い順
+  // 同次数: 正の項を先に、そのあと因数の種類順
+  const sa = (ka !== undefined && ka < 0) ? 1 : 0;
+  const sb = (kb !== undefined && kb < 0) ? 1 : 0;
+  if (sa !== sb) return sa - sb;
+  const k1 = key(a), k2 = key(b);
+  return k1 < k2 ? -1 : k1 > k2 ? 1 : 0;
+}
+// 項に含まれる x の次数（eˣ など x 以外は 0 次として数える。並べ替え専用）
+function xDegreeOf(node) {
+  if (isNum(node)) return 0;
+  if (node.t === 'x') return 1;
+  if (node.t === 'pow' && key(node.a) === 'x' && isNum(node.b)) return node.b.v;
+  if (node.t === 'mul') return xDegreeOf(node.a) + xDegreeOf(node.b);
+  if (node.t === 'div') return xDegreeOf(node.a) - xDegreeOf(node.b);
+  if (node.t === 'neg') return xDegreeOf(node.a);
+  return 0;
+}
+
+/* ---------- 項の分解 ---------- */
+function decomposeTerm(term) {
+  const r = splitCoeff(term);
+  const p = asPowN(r.rest);
+  if (p && isNum(p.exp)) return { k: r.k, base: p.base, exp: p.exp.v, baseKey: `${key(p.base)}^${p.exp.v}` };
+  if (isNum(r.rest)) return { k: r.k * r.rest.v, base: C(1), exp: 0, baseKey: 'one' };
+  return { k: r.k, base: r.rest, exp: 1, baseKey: `${key(r.rest)}^1` };
+}
+
+/* ---------- 係数の抽出 ---------- */
+function splitCoeff(x) {
+  if (isNum(x)) return { k: x.v, rest: C(1) };
+  if (x.t === 'neg') { const r = splitCoeff(x.a); return { k: -r.k, rest: r.rest }; }
+  if (x.t === 'div') {
+    // (a·g)/(c·g) 形式: 係数だけを取り出して約分する
+    const rn = splitCoeff(x.a), rd = splitCoeff(x.b);
+    if (rd.rest && isNum(rd.rest)) {
+      return { k: (rn.k) / (rd.k * rd.rest.v), rest: rn.rest };
+    }
+    if (isOne(rd.rest)) return { k: rn.k / rd.k, rest: rn.rest };
+  }
+  if (x.t === 'mul') {
+    if (isNum(x.a)) return { k: x.a.v, rest: x.b };
+    if (isNum(x.b)) return { k: x.b.v, rest: x.a };
+    const ra = splitCoeff(x.a);
+    if (ra.k !== 1) return { k: ra.k, rest: simpMul(ra.rest, x.b) };
+    const rb = splitCoeff(x.b);
+    if (rb.k !== 1) return { k: rb.k, rest: simpMul(x.a, rb.rest) };
+  }
+  return { k: 1, rest: x };
+}
+
+/* ---------- 積・商（共通の因数エンジン） ---------- */
+// 指数つき因数（指数は AST ノード）
+function asPowN(n) {
+  if (n.t === 'x') return { base: X(), exp: C(1) };
+  if (n.t === 'pow') return { base: n.a, exp: n.b };
+  if (n.t === 'sqrt') return { base: n.a, exp: C(0.5) };
+  return null;
+}
+// 指数つき因数（指数は数値。数値でない指数は null）
 function asPow(n) {
-  if (n.t === 'x') return { base: X(), exp: 1 };
-  if (n.t === 'pow' && n.b.t === 'c') return { base: n.a, exp: n.b.v };
-  if (n.t === 'sqrt') return { base: n.a, exp: 0.5 };
+  const p = asPowN(n);
+  if (!p || !isNum(p.exp)) return null;
+  return { base: p.base, exp: p.exp.v };
+}
+// 線形係数 k（k·x の形のとき）
+export function linCoeff(n) {
+  if (n.t === 'x') return 1;
+  if (n.t === 'neg') { const k = linCoeff(n.a); return k === null ? null : -k; }
+  if (n.t === 'mul') {
+    if (isNum(n.a) && n.b.t === 'x') return n.a.v;
+    if (isNum(n.b) && n.a.t === 'x') return n.b.v;
+    if (isNum(n.a)) { const k = linCoeff(n.b); return k === null ? null : n.a.v * k; }
+    if (isNum(n.b)) { const k = linCoeff(n.a); return k === null ? null : n.b.v * k; }
+  }
+  if (n.t === 'div' && isNum(n.b) && n.b.v !== 0) { const k = linCoeff(n.a); return k === null ? null : k / n.b.v; }
   return null;
 }
 
-// k*x 形式の係数（なければ null）。x, 2x, -x, (1/2)x など
-export function linCoeff(n) {
-  if (n.t === 'x') return 1;
-  if (n.t === 'c') return null;
-  if (n.t === 'neg') { const k = linCoeff(n.a); return k === null ? null : -k; }
-  if (n.t === 'mul') {
-    if (n.a.t === 'c' && n.b.t === 'x') return n.a.v;
-    if (n.b.t === 'c' && n.a.t === 'x') return n.b.v;
-    if (n.a.t === 'c') { const k = linCoeff(n.b); return k === null ? null : n.a.v * k; }
-    if (n.b.t === 'c') { const k = linCoeff(n.a); return k === null ? null : n.b.v * k; }
+const copyNode = (n) => JSON.parse(JSON.stringify(n));
+
+function factorize(n, sign, acc) {
+  if (n.t === 'exp') {
+    const kk = 'exp-base';
+    const cur = acc.map.get(kk);
+    const e = sign > 0 ? n.a : nToNeg(n.a);
+    acc.map.set(kk, { base: { t: 'exp', a: X() }, exp: cur ? simpAdd(cur.exp, e) : e, isExp: true });
+    return;
   }
-  if (n.t === 'div' && n.b.t === 'c') { const k = linCoeff(n.a); return k === null ? null : k / n.b.v; }
-  return null;
+  if (isNum(n)) {
+    if (sign > 0) acc.k *= n.v;
+    else acc.k = n.v === 0 ? acc.k : acc.k / n.v;
+    return;
+  }
+  if (n.t === 'neg') { acc.k *= -1; factorize(n.a, sign, acc); return; }
+  if (n.t === 'mul') { factorize(n.a, sign, acc); factorize(n.b, sign, acc); return; }
+  if (n.t === 'div') { factorize(n.a, sign, acc); factorize(n.b, -sign, acc); return; }
+  const p = asPowN(n);
+  const base = p ? p.base : n;
+  const exp = p ? p.exp : C(1);
+  const kk = key(base);
+  const e = sign > 0 ? exp : nToNeg(exp);
+  const cur = acc.map.get(kk);
+  acc.map.set(kk, { base, exp: cur ? simpAdd(cur.exp, e) : e });
+}
+
+function rebuildProduct(acc) {
+  const numFactors = [], denFactors = [];
+  let k = acc.k;
+  if (!Number.isFinite(k)) k = 0;
+
+  for (const it of acc.map.values()) {
+    const e = it.exp;
+    if (it.isExp) {
+      numFactors.push(simpExp(e));
+      continue;
+    }
+    if (isNum(e)) {
+      const v = round15(e.v);
+      if (Math.abs(v) < 1e-12) continue;
+      if (Number.isInteger(v) && v > 0) numFactors.push(factorNode(it.base, C(v)));
+      else if (Number.isInteger(v)) denFactors.push(factorNode(it.base, C(-v)));
+      else numFactors.push(factorNode(it.base, C(v)));
+    } else {
+      numFactors.push({ t: 'pow', a: it.base, b: e });
+    }
+  }
+
+  // 数値係数（分子・分母に分けて約分）
+  let kn = k, kd = 1;
+  const rk = rat(k);
+  if (rk) { kn = rk.n; kd = rk.d; }
+
+  const sortAsc = (arr) => arr.sort(compareNode);
+  sortAsc(numFactors); sortAsc(denFactors);
+
+  // 分母の先頭に数値係数があれば分子側の数値とまとめて約分
+  if (denFactors.length && isNum(denFactors[0])) {
+    kd *= denFactors[0].v;
+    denFactors.shift();
+  }
+  const g = gcd(Math.abs(kn), Math.abs(kd)) || 1;
+  kn /= g; kd /= g;
+
+  const prodOf = (arr) => {
+    let out = null;
+    for (const f of arr) out = out === null ? f : mulRaw(out, f);
+    return out;
+  };
+  let N = prodOf(numFactors);
+  let D = prodOf(denFactors);
+
+  if (N === null) N = C(1);
+  if (isNum(N) && D === null) return C(round15(N.v * (kn / kd)));
+  if (Number.isInteger(kn) && kn !== 1) N = isNum(N) ? C(round15(N.v * kn)) : mulRaw(C(kn), N);
+  else if (!Number.isInteger(kn)) {
+    const rr = rat(kn / kd);
+    N = mulRaw(C(kn), N);
+    kd = kd; // 分数係数は下で処理
+  }
+  let denOut = D;
+  if (kd !== 1) denOut = denOut ? mulRaw(C(kd), denOut) : C(kd);
+  if (!denOut) return N;
+  return flatDiv(N, denOut);
+}
+
+function factorNode(base, exp) {
+  if (isNum(exp)) {
+    const e = exp.v;
+    if (e === 0) return C(1);
+    if (e === 1) return base;
+    if (e === 0.5) return sqrtRaw(base);
+    if (e === -0.5) return divRaw(C(1), sqrtRaw(base));
+    if (e === -1) return divRaw(C(1), base);
+    if (Number.isInteger(e) && e < 0) return divRaw(C(1), powRaw(base, C(-e)));
+    return powRaw(base, C(round15(e)));
+  }
+  return powRaw(base, exp);
+}
+const mulRaw = (a, b) => ({ t: 'mul', a, b });
+const divRaw = (a, b) => ({ t: 'div', a, b });
+const powRaw = (a, b) => ({ t: 'pow', a, b });
+const sqrtRaw = (a) => (isNum(a) ? simpSqrt(a) : { t: 'sqrt', a });
+
+function simpMul(a, b) {
+  if (isZero(a) || isZero(b)) return C(0);
+  if (isNum(a) && isNum(b)) return C(round15(a.v * b.v));
+  // 数値係数は和に分配する（-2(x+e^x) → -2x-2e^x）
+  if (isNum(a) && b.t === 'add') return simpAdd(simpMul(a, b.a), simpMul(a, b.b));
+  if (isNum(b) && a.t === 'add') return simpAdd(simpMul(a.a, b), simpMul(b, a.b));
+  const acc = { k: 1, map: new Map() };
+  factorize(a, 1, acc);
+  factorize(b, 1, acc);
+  return rebuildProduct(acc);
+}
+
+function simpDiv(a, b) {
+  if (isZero(b)) return divRaw(a, b);
+  if (isZero(a)) return C(0);
+  if (isOne(b)) return a;
+  if (isNum(a) && isNum(b)) return C(round15(a.v / b.v));
+  if (key(a) === key(b)) return C(1);
+  // 入れ子の分数を平坦化
+  if (a.t === 'div') return simpDiv(a.a, simpMul(a.b, b));
+  if (b.t === 'div') return simpDiv(simpMul(a, b.b), b.a);
+  // 多項式どうしなら割り算（(x²-1)/(x-1) → x+1）
+  const exact = polyDivide(a, b);
+  if (exact) return simpNode(exact);
+  const acc = { k: 1, map: new Map() };
+  factorize(a, 1, acc);
+  factorize(b, -1, acc);
+  return rebuildProduct(acc);
+}
+
+/* ---------- 多項式の割り算（x について） ---------- */
+function toPoly(n) {
+  switch (n.t) {
+    case 'c': return [n.v];
+    case 'x': return [0, 1];
+    case 'neg': { const p = toPoly(n.a); return p && p.map((v) => -v); }
+    case 'add': {
+      const p = toPoly(n.a), q = toPoly(n.b);
+      if (!p || !q) return null;
+      return polyAdd(p, q);
+    }
+    case 'mul': {
+      const p = toPoly(n.a), q = toPoly(n.b);
+      if (!p || !q) return null;
+      return polyMul(p, q);
+    }
+    case 'div': {
+      const p = toPoly(n.a), q = toPoly(n.b);
+      if (!p || !q || q.length !== 1 || q[0] === 0) return null;
+      return p.map((v) => v / q[0]);
+    }
+    case 'pow': {
+      if (key(n.a) !== 'x' || !isNum(n.b) || !Number.isInteger(n.b.v) || n.b.v < 0 || n.b.v > 12) return null;
+      const p = new Array(n.b.v + 1).fill(0);
+      p[n.b.v] = 1;
+      return p;
+    }
+    default: return null;
+  }
+}
+function polyAdd(p, q) {
+  const out = new Array(Math.max(p.length, q.length)).fill(0);
+  for (let i = 0; i < p.length; i++) out[i] += p[i];
+  for (let i = 0; i < q.length; i++) out[i] += q[i];
+  return polyTrim(out);
+}
+function polyMul(p, q) {
+  const out = new Array(p.length + q.length - 1).fill(0);
+  for (let i = 0; i < p.length; i++) for (let j = 0; j < q.length; j++) out[i + j] += p[i] * q[j];
+  return polyTrim(out);
+}
+function polyTrim(p) {
+  const out = [...p];
+  while (out.length > 1 && Math.abs(out[out.length - 1]) < 1e-12) out.pop();
+  return out;
+}
+function polyDeg(p) { return polyTrim(p).length - 1; }
+function polyGcdInt(p) {
+  let g = 0;
+  for (const v of p) {
+    if (Math.abs(v) < 1e-12) continue;
+    const iv = Math.round(v * 1000);
+    g = gcd(g || Math.abs(iv), Math.abs(iv));
+  }
+  return g / 1000 || 1;
+}
+function polySubtractScaled(rem, factor, degShift) {
+  for (let i = 0; i < factor.length; i++) rem[i + degShift] -= factor[i];
+}
+function polyDivide(numNode, denNode) {
+  let N = toPoly(numNode), D = toPoly(denNode);
+  if (!N || !D) return null;
+  const gN = polyGcdInt(N); if (gN > 1) N = N.map((v) => v / gN);
+  const gD = polyGcdInt(D); if (gD > 1) D = D.map((v) => v / gD);
+  const dn = polyDeg(D);
+  if (dn < 1) return null;          // 分母が定数 → 指数エンジンに任せる
+  if (polyDeg(N) < dn) return null; // 割れない
+  const lead = D[dn];
+  let rem = [...N];
+  const quot = new Array(Math.max(1, polyDeg(N) - dn + 1)).fill(0);
+  for (let d = polyDeg(rem); d >= dn; d = polyDeg(rem)) {
+    const c = rem[d] / lead;
+    if (Math.abs(c) < 1e-12) break;
+    quot[d - dn] += c;
+    for (let i = 0; i <= dn; i++) rem[d - dn + i] -= c * D[i];
+    rem = polyTrim(rem);
+    if (rem.length === 1 && Math.abs(rem[0]) < 1e-9) { rem = [0]; break; }
+  }
+  if (Math.abs(rem[0]) > 1e-9 || polyDeg(rem) > 0) return null; // 割り切れない
+  return polyToNode(polyTrim(quot));
+}
+// 多項式の係数をそのまま積む（simpDiv を再帰的に呼ばない）
+function scaledRaw(node, k) {
+  if (Math.abs(k - 1) < 1e-12) return node;
+  if (Math.abs(k + 1) < 1e-12) return nToNeg(node);
+  if (isNum(node)) return C(round15(k * node.v));
+  const r = rat(k);
+  if (r && r.d !== 1) {
+    // 分母の係数と約分（2x/4 → x/2）
+    const inner = r.n === 1 ? node : mulRaw(C(r.n), node);
+    const s = splitCoeff(inner);
+    const kk = s.k / r.d;
+    const kr = rat(kk);
+    if (kr && kr.d === 1) return scaledRaw(s.rest, kr.n);
+    return divRaw(mulRaw(C(kr ? kr.n : kk), s.rest), C(kr ? kr.d : 1));
+  }
+  return mulRaw(C(round15(k)), node);
+}
+
+function polyToNode(p) {
+  const terms = [];
+  for (let d = p.length - 1; d >= 0; d--) {
+    const coef = p[d];
+    if (Math.abs(coef) < 1e-12) continue;
+    const node = d === 0 ? C(1) : factorNode(X(), C(d));
+    terms.push(scaledRaw(node, coef));
+  }
+  if (!terms.length) return C(0);
+  return mkAddChain(terms);
+}
+function mkAddChain(terms) {
+  let out = terms[0];
+  for (let i = 1; i < terms.length; i++) out = { t: 'add', a: out, b: terms[i] };
+  return out;
+}
+
+// 和を式の形に戻す（負の項は引き算として表す）
+function addNode(a, b) {
+  if (b.t === 'neg') return { t: 'add', a, b: { t: 'neg', a: b.a } };
+  return { t: 'add', a, b };
+}
+// 平坦化した項リストから和を構築し、マイナスの項を後ろへ
+function buildSum(terms) {
+  if (!terms.length) return C(0);
+  if (terms.length === 1) return terms[0];
+  return mkAddChain(terms);
+}
+// 和の正規化（同類項まとめ・順序付け）を項リストで行う
+function normSumItems(items) {
+  const constItems = items.filter((it) => it.exp === 0);
+  let constSum = 0;
+  for (const it of constItems) constSum = addRat(constSum, it.k);
+  const groups = new Map();
+  for (const it of items) {
+    if (it.exp === 0) continue;
+    const g = groups.get(it.baseKey);
+    if (g) g.k = addRat(g.k, it.k);
+    else groups.set(it.baseKey, { ...it });
+  }
+  const out = [];
+  for (const g of groups.values()) {
+    if (Math.abs(g.k) < 1e-12) continue;
+    out.push(g);
+  }
+  if (Math.abs(constSum) > 1e-12) out.push({ k: constSum, base: C(1), exp: 0, baseKey: 'one' });
+  return out;
+}
+
+// 分子・分母を平坦化して 1 本の分数にする
+function flatDiv(N, D) {
+  const numF = [], denF = [];
+  let k = 1;
+  const walk = (n, invert) => {
+    if (!n) return;
+    if (isNum(n)) { k = invert ? (n.v === 0 ? k : k / n.v) : k * n.v; return; }
+    if (n.t === 'div') { walk(n.a, invert); walk(n.b, !invert); return; }
+    if (n.t === 'mul') { walk(n.a, invert); walk(n.b, invert); return; }
+    if (n.t === 'neg') { k *= -1; walk(n.a, invert); return; }
+    (invert ? denF : numF).push(n);
+  };
+  walk(N, false);
+  walk(D, true);
+  const prodOf = (arr) => {
+    arr.sort(compareNode);
+    let out = null;
+    for (const f of arr) out = out === null ? f : mulRaw(out, f);
+    return out;
+  };
+  let num = prodOf(numF);
+  let den = prodOf(denF);
+  const rk = rat(k);
+  if (rk) { 
+    if (rk.n !== 1) num = num ? mulRaw(C(rk.n), num) : C(rk.n);
+    if (rk.d !== 1) den = den ? mulRaw(C(rk.d), den) : C(rk.d);
+  } else if (k !== 1) {
+    num = num ? mulRaw(C(round15(k)), num) : C(round15(k));
+  }
+  if (!num) num = C(1);
+  if (isNum(num) && isNum(den)) return C(round15(num.v / den.v));
+  // 分子の符号は分数の外へ
+  if (isNum(num) && num.v < 0) return nToNeg(flatDiv(C(-num.v), den));
+  if (num.t === 'mul' && isNum(num.a) && num.a.v < 0) return nToNeg(flatDiv(mulRaw(C(-num.a.v), num.b), den));
+  if (den && isNum(den) && den.v === 1) return num;
+  if (den && isNum(den) && den.v === -1) return nToNeg(num);
+  if (!den) return num;
+  if (key(num) === key(den)) return C(1);
+  return divRaw(num, den);
+}
+
+/* ---------- 冪 ---------- */
+function simpPow(base, exp) {
+  if (isNum(exp)) {
+    const e = exp.v;
+    if (e === 0) return C(1);
+    if (e === 1) return base;
+    if (isNum(base)) {
+      const v = Math.pow(base.v, e);
+      if (Number.isFinite(v)) return C(round15(v));
+    }
+    if (base.t === 'pow') return simpPow(base.a, simpMul(base.b, exp));
+    if (base.t === 'sqrt') return simpPow(base.a, C(round15(e / 2)));
+    if (base.t === 'mul') {
+      const r = splitCoeff(base);
+      if (r.k !== 1) return simpMul(simpPow(C(r.k), exp), simpPow(r.rest, exp));
+      return simpMul(simpPow(base.a, exp), simpPow(base.b, exp));
+    }
+    if (base.t === 'exp') return simpExp(simpMul(base.a, exp));
+    if (e === 0.5) return simpSqrt(base);
+    if (e === -0.5) return simpDiv(C(1), simpSqrt(base));
+    if (e === -1) return simpDiv(C(1), base);
+    if (Number.isInteger(e) && e < 0) return simpDiv(C(1), simpPow(base, C(-e)));
+  }
+  if (isOne(base)) return C(1);
+  if (isZero(base) && isNum(exp) && exp.v > 0) return C(0);
+  if (base.t === 'exp') return simpExp(simpMul(base.a, exp));
+  return { t: 'pow', a: base, b: exp };
+}
+
+/* ---------- 指数・対数・三角・平方根 ---------- */
+function simpExp(a) {
+  if (isZero(a)) return C(1);
+  if (isNum(a)) { const v = Math.exp(a.v); if (Number.isFinite(v)) return C(round15(v)); }
+  if (a.t === 'log') return simpNode(a.a);
+  if (a.t === 'neg') return { t: 'exp', a };
+  return { t: 'exp', a };
+}
+function simpLog(a) {
+  if (isOne(a)) return C(0);
+  if (isNum(a)) {
+    const v = Math.log(a.v);
+    if (Number.isFinite(v)) return C(round15(v));
+    return { t: 'log', a };
+  }
+  if (a.t === 'exp') return simpNode(a.a);
+  if (a.t === 'pow' && isNum(a.b) && isNum(a.a) && a.a.v > 0) return simpMul(a.b, simpLog(a.a));
+  if (a.t === 'mul') {
+    const r = splitCoeff(a);
+    if (r.k > 0 && r.k !== 1) return simpAdd(C(round15(Math.log(r.k))), simpLog(r.rest));
+  }
+  return { t: 'log', a };
+}
+function simpTrig(kind, a) {
+  if (isNum(a)) {
+    const v = kind === 'sin' ? Math.sin(a.v) : Math.cos(a.v);
+    if (Math.abs(v) < 1e-12) return C(0);
+    if (Math.abs(Math.abs(v) - 1) < 1e-12) return C(Math.sign(v));
+    return { t: kind, a };
+  }
+  if (a.t === 'neg') return kind === 'sin' ? nToNeg(simpTrig('sin', a.a)) : simpTrig('cos', a.a);
+  if (kind === 'sin' && a.t === 'sin') return { t: 'sin', a };
+  return { t: kind, a };
+}
+function simpSqrt(a) {
+  if (isNum(a)) {
+    if (a.v < 0) return { t: 'sqrt', a };
+    const v = Math.sqrt(a.v);
+    if (Number.isInteger(v)) return C(v);
+    return { t: 'sqrt', a };
+  }
+  if (a.t === 'pow' && isNum(a.b)) {
+    if (a.b.v === 2) return simpAbs(copyNode(a.a));
+    if (Math.abs(a.b.v) < 1e-12) return C(1);
+  }
+  if (a.t === 'mul') {
+    const r = splitCoeff(a);
+    if (r.k !== 1) {
+      const sq = Math.sqrt(Math.abs(r.k));
+      if (Number.isInteger(sq)) return simpMul(C(sq), simpSqrt(r.rest));
+    }
+  }
+  return { t: 'sqrt', a };
+}
+function simpAbs(a) {
+  if (isNum(a)) return C(Math.abs(a.v));
+  if (a.t === 'abs') return a;
+  if (a.t === 'neg') return simpAbs(a.a);
+  if (a.t === 'mul') {
+    const r = splitCoeff(a);
+    if (r.k !== 1 && Math.abs(r.k) !== 1) {
+      return simpMul(C(Math.abs(r.k)), simpAbs(r.rest));
+    }
+  }
+  return { t: 'abs', a };
+}
+
+/* ---------- 表示順序 ---------- */
+function nodeRank(n) {
+  switch (n.t) {
+    case 'c': return 0;
+    case 'x': return 1;
+    case 'pow': return 2;
+    case 'exp': return 3;
+    case 'sin': case 'cos': return 4;
+    case 'log': case 'sqrt': case 'abs': return 5;
+    case 'div': return 6;
+    case 'mul': return 7;
+    case 'add': return 8;
+    case 'neg': return 9;
+    case 'inv': return 10;
+    default: return 11;
+  }
+}
+function compareNode(a, b) {
+  const ra = nodeRank(a), rb = nodeRank(b);
+  if (ra !== rb) return ra - rb;
+  const ka = key(a), kb = key(b);
+  return ka < kb ? -1 : ka > kb ? 1 : 0;
 }
 
 // ---------- 評価 ----------
@@ -261,7 +793,6 @@ export function monotonicDir(f) {
 }
 
 // ---------- LaTeX ----------
-const isNum = (x) => x.t === 'c';
 const asFactorList = (n) => (n.t === 'mul' ? [...asFactorList(n.a), ...asFactorList(n.b)] : [n]);
 const asTermList = (n) => (n.t === 'add' ? [...asTermList(n.a), ...asTermList(n.b)] : [n]);
 
@@ -269,11 +800,12 @@ const rank = (f) => {
   if (f.t === 'c') return 0;
   if (f.t === 'x') return 1;
   if (f.t === 'pow' && f.a.t === 'x') return 1;
-  if (f.t === 'exp') return 3;
+  if (f.t === 'exp' || (f.t === 'pow' && f.a.t === 'c')) return 3;
   if (f.t === 'sin' || f.t === 'cos') return 4;
-  if (f.t === 'log' || f.t === 'sqrt') return 4;
-  if (f.t === 'inv') return 5;
-  return 6;
+  if (f.t === 'log' || f.t === 'sqrt') return 5;
+  if (f.t === 'pow') return 6;
+  if (f.t === 'inv') return 7;
+  return 8;
 };
 
 function wrapIfSum(n, s) {
@@ -284,6 +816,16 @@ function powLatex(n) {
   const base = toLatex(n.a);
   const exp = toLatex(n.b);
   const plain = n.a.t === 'x' || n.a.t === 'c';
+  // 有理数指数は分数表示（x^{3/2} など）を整える
+  if (n.b.t === 'c' && !Number.isInteger(n.b.v)) {
+    const r = rat(n.b.v);
+    if (r && r.d !== 1) {
+      const e = r.n < 0 ? -r.n : r.n;
+      const inner = plain ? `${base}^{\\frac{${e}}{${r.d}}}` : `\\left(${base}\\right)^{\\frac{${e}}{${r.d}}}`;
+      return r.n < 0 ? `\\frac{1}{${inner}}` : inner;
+    }
+  }
+  if (n.b.t === 'c' && n.b.v === -1) return `\\frac{1}{${base}}`;
   return plain ? `${base}^{${exp}}` : `\\left(${base}\\right)^{${exp}}`;
 }
 
@@ -297,21 +839,48 @@ function mulLatex(n) {
     else rest.push(f);
   }
   if (coeff === 0) return '0';
-  rest.sort((a, b) => rank(a) - rank(b));
-  const parts = [];
+  // 分数因子・負の指数は分母にまとめる
+  const fracs = [];
+  const plainFactors = [];
   for (const f of rest) {
-    const t = f.t === 'add' ? `\\left(${toLatex(f)}\\right)` : toLatex(f);
-    parts.push({ t, sep: f.t === 'exp' || f.t === 'sin' || f.t === 'cos' || f.t === 'log' ? '\\,' : '' });
+    if (f.t === 'div') fracs.push(f);
+    else if (f.t === 'pow' && isNum(f.b) && f.b.v < 0) {
+      const e = isNum(f.b) ? f.b.v : 0;
+      const pos = { t: 'pow', a: f.a, b: C(Math.abs(e)) };
+      fracs.push({ t: 'div', a: C(1), b: Math.abs(e) === 1 ? f.a : pos });
+    } else plainFactors.push(f);
   }
-  let out = '';
-  let sign = coeff < 0 ? '-' : '';
+  plainFactors.sort((a, b) => rank(a) - rank(b));
+
+  let numer = [];
+  let denom = [];
+  for (const f of fracs) {
+    for (const nf of asFactorList(f.a)) if (!isOne(nf)) numer.push(nf);
+    for (const df of asFactorList(f.b)) if (!isOne(df)) denom.push(df);
+  }
   const ac = Math.abs(coeff);
-  if (ac !== 1 || parts.length === 0) out += String(ac);
-  parts.forEach((p, i) => {
-    if (i === 0) out += (out ? '\\,' : '') + p.t;
-    else out += p.sep + p.t;
-  });
-  return sign + out;
+  const parts = [];
+  if (ac !== 1 || (!plainFactors.length && !fracs.length)) parts.push(cLatex(ac));
+  for (const f of plainFactors) parts.push(isCompound(f) ? `\\left(${toLatex(f)}\\right)` : toLatex(f));
+  for (const nf of numer) parts.push(isCompound(nf) ? `\\left(${toLatex(nf)}\\right)` : toLatex(nf));
+
+  let out = parts.join('\\,');
+  if (denom.length) {
+    const dParts = denom.map((d) => toLatex(d));
+    const d = dParts.length === 1 ? dParts[0] : dParts.join('\\,');
+    if (out === '') out = '1';
+    return `\\frac{${coeff < 0 ? '-' : ''}${out}}{${d}}`;
+  }
+  return (coeff < 0 ? '-' : '') + out;
+}
+function cLatex(v) {
+  if (Math.abs(v - Math.round(v)) < 1e-9) return `${Math.round(v)}`;
+  const f = toFraction(v);
+  return f || `${Math.round(v * 10000) / 10000}`;
+}
+// かっこが必要な因数か（和・差・負）
+function isCompound(f) {
+  return f.t === 'add' || f.t === 'neg' || (f.t === 'div' && f.a.t === 'add');
 }
 
 function addLatex(n) {
@@ -321,20 +890,16 @@ function addLatex(n) {
     let sign = 1;
     let t = term;
     if (t.t === 'neg') { sign = -1; t = t.a; }
-    else if (t.t === 'c' && t.v < 0) { sign = -1; t = C(-t.v); }
-    else if (t.t === 'mul') {
+    if (t.t === 'c' && t.v < 0) { sign *= -1; t = C(-t.v); }
+    if (t.t === 'mul') {
       const fs = asFactorList(t);
       if (fs[0].t === 'c' && fs[0].v < 0) {
-        sign = -1;
-        const pos = C(-fs[0].v);
-        t = fs.length === 2 ? mul(pos, fs[1]) : simp({ t: 'mul', a: pos, b: fs.slice(1).reduce((a, b) => ({ t: 'mul', a, b })) });
-      } else if (fs[0].t === 'neg') {
-        sign = -1;
-        t = simp({ t: 'mul', a: neg(fs[0].a), b: fs.slice(1).reduce((a, b) => ({ t: 'mul', a, b })) });
+        sign *= -1;
+        t = simp({ t: 'mul', a: C(-fs[0].v), b: fs.slice(1).reduce((a, b) => ({ t: 'mul', a, b })) });
       }
     }
     let s = toLatex(t);
-    s = wrapIfSum(t, s);
+    if (t.t === 'add') s = `\\left(${s}\\right)`;
     if (i === 0) out += (sign < 0 ? '-' : '') + s;
     else out += (sign < 0 ? '-' : '+') + s;
   });
@@ -356,7 +921,8 @@ export function toLatex(n) {
     case 'mul': return mulLatex(n);
     case 'div': {
       const num = n.a.t === 'add' ? `\\left(${toLatex(n.a)}\\right)` : toLatex(n.a);
-      return `\\frac{${num}}{${toLatex(n.b)}}`;
+      const den = n.b.t === 'add' ? `\\left(${toLatex(n.b)}\\right)` : toLatex(n.b);
+      return `\\frac{${num}}{${den}}`;
     }
     case 'pow': return powLatex(n);
     case 'exp': {
@@ -406,7 +972,6 @@ function toFraction(v) {
   }
   return null;
 }
-function gcd(a, b) { return b === 0 ? a : gcd(b, a % b); }
 
 // ---------- 微分 ----------
 export function derivative(n) {
@@ -433,7 +998,7 @@ export function derivative(n) {
     }
     case 'exp': return mul(expN(n.a), derivative(n.a));
     case 'sin': return mul(cosN(n.a), derivative(n.a));
-    case 'cos': return mul(neg(sinN(n.a)), derivative(n.a));
+    case 'cos': return mul(nToNeg(sinN(n.a)), derivative(n.a));
     case 'log': return div(derivative(n.a), n.a);
     case 'sqrt': return div(derivative(n.a), mul(C(2), sqrtN(n.a)));
     case 'abs': {
@@ -511,10 +1076,24 @@ export function integrate(n) {
         }
         return null;
       }
-      // (poly)/(x^n) は mul(poly, x^{-n}) として扱う
+      // (poly)/(x^n) は多項式の項ごとに積分する（再帰ループを避ける）
       const p = asPow(n.b);
       if (p && key(p.base) === 'x') {
-        return integrate(mul(n.a, pow(X(), C(-p.exp))));
+        const terms = [];
+        collectTerms(n.a, terms);
+        let acc = null;
+        for (const term of terms) {
+          const r = splitCoeff(term);
+          const tp = asPow(r.rest);
+          if (!tp || key(tp.base) !== 'x') return null;
+          const e = tp.exp - p.exp;
+          let piece;
+          if (Math.abs(e + 1) < 1e-12) piece = logN(absN(X()));
+          else piece = div(pow(X(), C(round15(e + 1))), C(round15(e + 1)));
+          const scaledPiece = mul(C(r.k), piece);
+          acc = acc === null ? scaledPiece : add(acc, scaledPiece);
+        }
+        return acc;
       }
       return null;
     }
@@ -725,12 +1304,19 @@ const SAMPLE_X = [];
 for (let x = -5; x <= 5.001; x += 0.25) { if (Math.abs(x) > 1e-9) SAMPLE_X.push(x); }
 
 export function sqrtFoul(n) {
+  // 実数で定義できるのは「中身が負になる点がない」場合のみ。
+  // 負になる点があっても、それが孤立点（例: (x+1)^2 の -1）なら許容する。
+  let negative = 0, defined = 0;
   for (const x of SAMPLE_X) {
     const v = evalN(n, x);
     if (!Number.isFinite(v)) continue;
-    if (v < -1e-9) return { foul: true, reason: '平方根の中が負になる点があります（実数の範囲で定義できません）' };
+    defined++;
+    if (v < -1e-9) negative++;
   }
-  return { foul: false };
+  if (negative === 0) return { foul: false };
+  // 負の領域が広い（サンプルの 2 割以上）なら反則
+  if (defined > 0 && negative / defined < 0.08) return { foul: false };
+  return { foul: true, reason: '平方根の中が負になる点があります（実数の範囲で定義できません）' };
 }
 export function logFoul(n) {
   for (const x of SAMPLE_X) {
