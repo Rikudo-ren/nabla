@@ -1,0 +1,1 @@
+{"name":"nabla-game","version":"1.0.0","type":"module","scripts":{"dev":"vite --host 0.0.0.0","build":"vite build","test":"node --test"},"dependencies":{"katex":"^0.16.22","lucide-react":"^0.468.0","nerdamer":"^1.1.13","react":"^19.0.0","react-dom":"^19.0.0","vite":"^6.1.0"},"devDependencies":{}}
