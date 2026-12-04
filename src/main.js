@@ -14,15 +14,15 @@ const tex = (t, display = false) =>
 const DIFFICULTIES = [
   {
     id: 'easy', num: 'Ⅰ', name: '入門', latin: 'Introductory',
-    desc: '手を読まない。反則もときどき。はじめての一手に。',
+    desc: '一手の結果を読まず、直感で選ぶ。はじめての対局に。',
   },
   {
     id: 'normal', num: 'Ⅱ', name: '標準', latin: 'Standard',
-    desc: '一手先の結果を評価する。次元の差を意識した打ち方。',
+    desc: '一手の次元差を評価して選ぶ。標準的な読み。',
   },
   {
     id: 'hard', num: 'Ⅲ', name: '上級', latin: 'Advanced',
-    desc: '二手読み。こちらの最善応手まで読んで場を削りにくる。',
+    desc: '二手読み。こちらの最善応手まで想定して場を削る。',
   },
 ];
 
@@ -81,8 +81,8 @@ function pushLog(who, text) {
   if (S.log.length > 60) S.log.pop();
 }
 
-function toast(msg, kind = '') {
-  S.toast = { msg, kind, id: Date.now() };
+function showToast(html, kind = '') {
+  S.toast = { msg: html, kind, id: Date.now() };
   render();
   const id = S.toast.id;
   setTimeout(() => {
@@ -183,6 +183,21 @@ function commit(side, move, { silent = false } = {}) {
   // 勝敗判定
   if (S.fields.cpu.length === 0) { endGame('player', 'dimension'); return true; }
   if (S.fields.player.length === 0) { endGame('cpu', 'dimension'); return true; }
+
+  // 山札切れ（引ききった直後）: 次元の大きい方の勝ち、等しければ引き分け
+  if (S.deck.length === 0) {
+    const pd = S.fields.player.length, cd = S.fields.cpu.length;
+    if (pd !== cd) { endGame(pd > cd ? 'player' : 'cpu', 'deck'); return true; }
+    S.gameOver = {
+      winner: 'draw', how: 'deck', turns: S.turnCount,
+      playerDim: pd, cpuDim: cd, difficulty: S.difficulty,
+    };
+    S.pending = null;
+    S.busy = true;
+    S.modal = 'result';
+    render();
+    return false;
+  }
   return true;
 }
 
@@ -227,7 +242,7 @@ function nextTurn() {
 }
 
 function cpuTurn() {
-  if (S.gameOver || S.turn !== 'cpu') return;
+  if (S.gameOver || S.turn !== 'cpu' || S.modal) return;
   S.busy = true;
   S.pending = null;
   render();
@@ -245,9 +260,11 @@ function cpuTurn() {
   move = repairMoveUids(move, hand);
 
   setTimeout(() => {
+    const before = { playerField: S.fields.player, cpuField: S.fields.cpu };
     const ok = commit('cpu', move);
     if (!ok) return;
     if (S.gameOver) return;
+    showToast(md(moveToText(move, before)), 'good');
     nextTurn();
   }, 780);
 }
@@ -385,7 +402,10 @@ function discardOne() {
   const hand = S.hands.player;
   if (!hand.length) {
     S.busy = true;
-    setTimeout(() => { if (!S.gameOver) nextTurn(); }, 120);
+    pushLog('player', '手札がないためパス');
+    if (S.deck.length) S.hands.player.push(S.deck.shift());
+    render();
+    setTimeout(() => { if (!S.gameOver) nextTurn(); }, 320);
     return;
   }
   const card = hand[0];
@@ -438,12 +458,13 @@ function renderTitle() {
         <div class="sub">CPU の強さを選ぶ</div>
         <div class="diff-list">
           ${DIFFICULTIES.map((d) => `
-            <button class="diff" data-diff="${d.id}">
+            <button class="diff" data-diff="${d.id}" data-desc="${d.desc}">
               <span class="num">${d.num}</span>
               <span class="nm">${d.name}<small>${d.latin}</small></span>
               <span class="arrow">→</span>
             </button>`).join('')}
         </div>
+        <p class="diff-note" id="diff-note">${DIFFICULTIES[1].desc}</p>
         <div class="menu-actions">
           <button class="ghost" data-open="rules">遊び方・演算子一覧</button>
           <button class="ghost" data-open="about">このゲームについて</button>
@@ -520,7 +541,8 @@ function renderSide(side) {
   const isCpu = side === 'cpu';
   const active = !S.gameOver && ((S.turn === 'cpu' && isCpu) || (S.turn === 'player' && !isCpu));
   const p = S.pending;
-  const targetable = !!(p && NEEDS_BASIS.includes(p.op));
+  const targetable = !!(p && (NEEDS_BASIS.includes(p.op) || NEEDS_SIDE.includes(p.op)));
+  const sidePicked = !!(p && p.target && p.target.side === side && NEEDS_SIDE.includes(p.op));
   const dim = field.length;
   return `
   <section class="side ${side}">
@@ -530,7 +552,7 @@ function renderSide(side) {
       <span class="bar"></span>
       <span class="badge">${tex(`\\dim V = ${dim}`)}</span>
     </div>
-    <div class="field ${targetable ? 'targetable' : ''}" data-field="${side}">
+    <div class="field ${targetable ? 'targetable' : ''} ${sidePicked ? 'drop-hint' : ''}" data-field="${side}">
       ${field.length === 0
         ? '<div class="empty-field">0 次元 — 基底なし</div>'
         : field.map((node, i) => {
@@ -554,7 +576,7 @@ function renderCard(card) {
   const selected = p && p.cardUids.includes(card.uid);
   const clickable = !S.gameOver && !S.busy && S.turn === 'player';
   const disabled = !clickable || (p && !selected && !(isFunc && (p.op === 'mul' || p.op === 'div')));
-  const label = isFunc ? 'Function' : 'Operator';
+  const label = isFunc ? 'F' : 'OP';
   const name = isFunc ? 'FUNCTION' : 'OPERATOR';
   return `
   <div class="card ${isFunc ? 'func' : 'op'} ${selected ? 'sel' : ''} ${disabled ? 'disabled' : ''}"
@@ -608,7 +630,7 @@ function renderTray() {
   // 追加先 / 作用させる場の選択
   if (NEEDS_SIDE.includes(p.op) && !p.target) {
     return `<div class="tray">
-      <span class="hint"><b>${opLabel}</b> — ${p.op === 'add' ? 'どちらの場に基底を追加する？' : 'どちらの場に作用させる？'}</span>
+      <span class="hint"><b>${opLabel}</b> — ${p.op === 'add' ? 'どちらの場に基底を追加する？（場をクリックしても選べる）' : 'どちらの場に作用させる？（場をクリックしても選べる）'}</span>
       <button class="btn" data-side="player">自分の場</button>
       <button class="btn" data-side="cpu">相手の場</button>
       <button class="btn quiet" data-act="cancel">戻る</button>
@@ -781,8 +803,8 @@ function aboutModal() {
       積分できない関数（初等関数で表せないもの）や、振動する極限は「反則」として扱われます。</p>
       <h4>難易度</h4>
       <ul>
-        <li><b>入門</b> — 手を読まずに選ぶ。反則も起こす。</li>
-        <li><b>標準</b> — 一手の結果を評価し、次元差を狙う。</li>
+        <li><b>入門</b> — 一手の結果を読まず、直感で選ぶ。</li>
+        <li><b>標準</b> — 一手の次元差を評価して選ぶ。</li>
         <li><b>上級</b> — こちらの最善応手まで読んで打つ。</li>
       </ul>
       <div class="foot">
@@ -837,6 +859,14 @@ function bind() {
   const app = document.getElementById('app');
   app.querySelectorAll('[data-diff]').forEach((el) => {
     el.addEventListener('click', () => newGame(el.dataset.diff));
+    el.addEventListener('mouseenter', () => {
+      const note = document.getElementById('diff-note');
+      if (note) note.textContent = el.dataset.desc;
+    });
+    el.addEventListener('focus', () => {
+      const note = document.getElementById('diff-note');
+      if (note) note.textContent = el.dataset.desc;
+    });
   });
   app.querySelectorAll('[data-open]').forEach((el) => {
     el.addEventListener('click', () => { S.modal = el.dataset.open; render(); });
@@ -854,13 +884,14 @@ function bind() {
       const side = el.dataset.basis;
       const index = Number(el.dataset.index);
       const p = S.pending;
-      if (p && (p.op === 'mul' || p.op === 'div') && p.target) {
-        // 対象を変更
+      if (!p) return;
+      if (NEEDS_SIDE.includes(p.op)) { p.target = { side, index: 0 }; render(); return; }
+      if ((p.op === 'mul' || p.op === 'div') && p.target) {
         p.target = { side, index };
         render();
         return;
       }
-      if (p && NEEDS_BASIS.includes(p.op)) pickTarget(side, index);
+      if (NEEDS_BASIS.includes(p.op)) pickTarget(side, index);
     });
   });
   app.querySelectorAll('[data-side]').forEach((el) => {

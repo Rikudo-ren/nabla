@@ -409,3 +409,17 @@ body::before {
   .field { min-height: clamp(88px, 13vh, 128px); }
   .basis { min-width: clamp(96px, 8vw, 128px); min-height: clamp(72px, 10vh, 100px); }
 }
+
+/* カード上部の小さな記号 */
+.card .corner {
+  font-size: 7.5px; letter-spacing: .18em; color: var(--muted);
+}
+.card .math .katex { font-size: 1.05em; }
+.card .math .katex .mfrac { font-size: .92em; }
+
+/* 難易度の説明 */
+.diff-note {
+  margin: 12px 0 0; min-height: 2.6em;
+  font-size: 11px; line-height: 1.85; letter-spacing: .04em; color: var(--muted);
+  border-top: 1px solid var(--line-soft); padding-top: 10px;
+}

@@ -261,77 +261,152 @@ export function monotonicDir(f) {
 }
 
 // ---------- LaTeX ----------
+const isNum = (x) => x.t === 'c';
+const asFactorList = (n) => (n.t === 'mul' ? [...asFactorList(n.a), ...asFactorList(n.b)] : [n]);
+const asTermList = (n) => (n.t === 'add' ? [...asTermList(n.a), ...asTermList(n.b)] : [n]);
+
+const rank = (f) => {
+  if (f.t === 'c') return 0;
+  if (f.t === 'x') return 1;
+  if (f.t === 'pow' && f.a.t === 'x') return 1;
+  if (f.t === 'exp') return 3;
+  if (f.t === 'sin' || f.t === 'cos') return 4;
+  if (f.t === 'log' || f.t === 'sqrt') return 4;
+  if (f.t === 'inv') return 5;
+  return 6;
+};
+
+function wrapIfSum(n, s) {
+  return (n.t === 'add' || (n.t === 'neg' && n.a.t === 'add')) ? `\\left(${s}\\right)` : s;
+}
+
+function powLatex(n) {
+  const base = toLatex(n.a);
+  const exp = toLatex(n.b);
+  const plain = n.a.t === 'x' || n.a.t === 'c';
+  return plain ? `${base}^{${exp}}` : `\\left(${base}\\right)^{${exp}}`;
+}
+
+function mulLatex(n) {
+  const factors = asFactorList(n);
+  let coeff = 1;
+  const rest = [];
+  for (const f of factors) {
+    if (f.t === 'c') coeff *= f.v;
+    else if (f.t === 'neg') { coeff *= -1; rest.push(f.a); }
+    else rest.push(f);
+  }
+  if (coeff === 0) return '0';
+  rest.sort((a, b) => rank(a) - rank(b));
+  const parts = [];
+  for (const f of rest) {
+    const t = f.t === 'add' ? `\\left(${toLatex(f)}\\right)` : toLatex(f);
+    parts.push({ t, sep: f.t === 'exp' || f.t === 'sin' || f.t === 'cos' || f.t === 'log' ? '\\,' : '' });
+  }
+  let out = '';
+  let sign = coeff < 0 ? '-' : '';
+  const ac = Math.abs(coeff);
+  if (ac !== 1 || parts.length === 0) out += String(ac);
+  parts.forEach((p, i) => {
+    if (i === 0) out += (out ? '\\,' : '') + p.t;
+    else out += p.sep + p.t;
+  });
+  return sign + out;
+}
+
+function addLatex(n) {
+  const terms = asTermList(n);
+  let out = '';
+  terms.forEach((term, i) => {
+    let sign = 1;
+    let t = term;
+    if (t.t === 'neg') { sign = -1; t = t.a; }
+    else if (t.t === 'c' && t.v < 0) { sign = -1; t = C(-t.v); }
+    else if (t.t === 'mul') {
+      const fs = asFactorList(t);
+      if (fs[0].t === 'c' && fs[0].v < 0) {
+        sign = -1;
+        const pos = C(-fs[0].v);
+        t = fs.length === 2 ? mul(pos, fs[1]) : simp({ t: 'mul', a: pos, b: fs.slice(1).reduce((a, b) => ({ t: 'mul', a, b })) });
+      } else if (fs[0].t === 'neg') {
+        sign = -1;
+        t = simp({ t: 'mul', a: neg(fs[0].a), b: fs.slice(1).reduce((a, b) => ({ t: 'mul', a, b })) });
+      }
+    }
+    let s = toLatex(t);
+    s = wrapIfSum(t, s);
+    if (i === 0) out += (sign < 0 ? '-' : '') + s;
+    else out += (sign < 0 ? '-' : '+') + s;
+  });
+  return out;
+}
+
 export function toLatex(n) {
+  if (!n) return '';
   switch (n.t) {
     case 'c': {
       const v = n.v;
       if (Number.isInteger(v) && Math.abs(v) < 1e12) return `${v}`;
-      // 分数に近い場合は分数表示
       const frac = toFraction(v);
       if (frac) return frac;
       return `${Math.round(v * 10000) / 10000}`;
     }
     case 'x': return 'x';
-    case 'add': return `${toLatex(n.a)}+${toLatex(n.b)}`;
-    case 'mul': {
-      // 係数 * x^n の形をきれいに
-      const a = n.a, b = n.b;
-      if (a.t === 'c' && a.v === -1) return `-${toLatex(b)}`;
-      if (b.t === 'c' && b.v === -1) return `-${toLatex(a)}`;
-      if (a.t === 'c' && Number.isInteger(a.v) && a.v === 2 && b.t === 'x') return '2x';
-      return `${toLatex(a)}\\cdot ${toLatex(b)}`;
-    }
+    case 'add': return addLatex(n);
+    case 'mul': return mulLatex(n);
     case 'div': {
-      const num = toLatex(n.a), den = toLatex(n.b);
-      return `\\frac{${num}}{${den}}`;
+      const num = n.a.t === 'add' ? `\\left(${toLatex(n.a)}\\right)` : toLatex(n.a);
+      return `\\frac{${num}}{${toLatex(n.b)}}`;
     }
-    case 'pow': {
-      const base = toLatex(n.a);
-      const exp = toLatex(n.b);
-      const needParen = n.a.t !== 'x' && n.a.t !== 'c';
-      return needParen ? `\\left(${base}\\right)^{${exp}}` : `${base}^{${exp}}`;
-    }
+    case 'pow': return powLatex(n);
     case 'exp': {
       const a = n.a;
       if (a.t === 'x') return 'e^{x}';
       const k = linCoeff(a);
       if (k !== null) {
         if (k === 1) return 'e^{x}';
-        return `e^{${k}x}`;
+        if (k === -1) return 'e^{-x}';
+        return `e^{${mulLatex({ t: 'mul', a: C(k), b: X() })}}`;
       }
       return `e^{${toLatex(a)}}`;
     }
     case 'sin': return `\\sin ${wrap(toLatex(n.a))}`;
     case 'cos': return `\\cos ${wrap(toLatex(n.a))}`;
-    case 'log': return `\\log ${wrap(toLatex(n.a))}`;
+    case 'log': {
+      if (n.a.t === 'abs') return `\\log ${toLatex(n.a)}`;
+      return `\\log ${wrap(toLatex(n.a))}`;
+    }
     case 'sqrt': return `\\sqrt{${toLatex(n.a)}}`;
     case 'abs': return `\\left|${toLatex(n.a)}\\right|`;
-    case 'neg': return `-${toLatex(n.a)}`;
+    case 'neg': return `-${wrapIfSum(n.a, toLatex(n.a))}`;
     case 'inv': return `\\left(${toLatex(n.f)}\\right)^{-1}`;
     default: return '?';
   }
 }
+
 function wrap(s) {
   if (s === 'x') return 'x';
-  if (/^[a-zA-Z0-9]+$/.test(s)) return s;
+  if (/^[a-zA-Z0-9^{}]+$/.test(s)) return s;
+  if (/^(-|\\frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\})$/.test(s)) return s;
   return `\\left(${s}\\right)`;
 }
+
 function toFraction(v) {
   const candidates = [[1,2],[1,3],[2,3],[1,4],[3,4],[1,5],[2,5],[3,5],[4,5],[1,6],[5,6],[1,8],[3,8],[5,8],[7,8]];
   for (const [p,q] of candidates) {
     if (Math.abs(v - p/q) < 1e-9) return `\\frac{${p}}{${q}}`;
     if (Math.abs(v + p/q) < 1e-9) return `-\\frac{${p}}{${q}}`;
   }
-  // 整数倍の分数
-  for (let q = 2; q <= 6; q++) {
+  for (let q = 2; q <= 12; q++) {
     const p = Math.round(v * q);
-    if (p !== 0 && Math.abs(v - p/q) < 1e-9 && Math.abs(p) < 20) {
-      if (q === 1) return `${p}`;
-      return `\\frac{${p}}{${q}}`;
+    if (p !== 0 && Math.abs(v - p/q) < 1e-9 && Math.abs(p) < 60) {
+      const g = gcd(Math.abs(p), q);
+      return `\\frac{${p / g}}{${q / g}}`;
     }
   }
   return null;
 }
+function gcd(a, b) { return b === 0 ? a : gcd(b, a % b); }
 
 // ---------- 微分 ----------
 export function derivative(n) {
