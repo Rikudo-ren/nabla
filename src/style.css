@@ -423,3 +423,31 @@ body::before {
   font-size: 11px; line-height: 1.85; letter-spacing: .04em; color: var(--muted);
   border-top: 1px solid var(--line-soft); padding-top: 10px;
 }
+
+/* タイトル: 初期配置の見本 */
+.specimen {
+  margin-top: clamp(16px, 3vh, 30px);
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  max-width: min(560px, 100%);
+}
+.specimen-head, .specimen-foot {
+  display: flex; align-items: center; gap: 10px;
+  font-size: 9px; letter-spacing: .22em; color: var(--muted); text-transform: uppercase;
+}
+.specimen-head .rule { flex: 1; height: 1px; background: var(--line-soft); }
+.specimen-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 12px 0 10px;
+}
+.specimen-row .chip {
+  display: grid; place-items: center;
+  min-width: 56px; height: 48px; padding: 0 14px;
+  background: var(--card); border: 1px solid var(--line);
+  box-shadow: 0 1px 0 rgba(255,255,255,.9) inset, 0 6px 14px -12px rgba(30,25,18,.9);
+  font-size: 16px;
+}
+.specimen-row .chip.muted { color: var(--muted); border-style: dashed; background: transparent; }
+.specimen-op { color: var(--seal); font-size: 13px; }
+.specimen-note { font-size: 12px; color: var(--ink-soft); margin-left: 4px; }
+.specimen-foot { display: block; line-height: 1.9; letter-spacing: .1em; text-transform: none; font-size: 9.5px; }

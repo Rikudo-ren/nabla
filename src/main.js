@@ -3,9 +3,9 @@ import 'katex/dist/katex.min.css';
 import './style.css';
 
 import { toLatex } from './math.js';
-import { ALL_CARDS, FUNC_CARDS, buildDeck } from './cards.js';
-import { applyMove, initialField, normalize } from './game.js';
-import { chooseCpuMove, genMoves, moveToText } from './ai.js';
+import { ALL_CARDS, buildDeck } from './cards.js';
+import { applyMove, initialField } from './game.js';
+import { chooseCpuMove, moveToText } from './ai.js';
 
 const tex = (t, display = false) =>
   katex.renderToString(t, { throwOnError: false, displayMode: display, output: 'html' });
@@ -44,8 +44,7 @@ const S = {
   toast: null,
   modal: null,
   confirm: null,
-  flash: [],   // 直前に変化した基底の key
-  fresh: null, // 直前に追加された基底
+  flash: [],   // 直前に変化した基底
 };
 
 const ownerName = (o) => (o === 'player' ? 'あなた' : 'CPU');
@@ -65,7 +64,6 @@ function newGame(difficulty) {
   S.turnCount = 1;
   S.screen = 'game';
   S.flash = [];
-  S.fresh = null;
   S.modal = null;
   pushLog('system', `${DIFFICULTIES.find((d) => d.id === difficulty).name}（${DIFFICULTIES.find((d) => d.id === difficulty).latin}）で開始`);
   render();
@@ -124,9 +122,6 @@ function draw(side, n) {
   for (let i = 0; i < n && S.deck.length; i++) S.hands[side].push(S.deck.shift());
 }
 
-/** 山札の残り枚数の表示用（自分が引ける枚数） */
-function deckLeft() { return S.deck.length; }
-
 /** 手を実行。反則なら敗北。 */
 function commit(side, move, { silent = false } = {}) {
   const engineFields = {
@@ -152,7 +147,6 @@ function commit(side, move, { silent = false } = {}) {
 
   // 変化した基底をハイライト（同一 position で式が変わった / 新規追加された）
   S.flash = [];
-  S.fresh = null;
   const sides = ['player', 'cpu'];
   for (const side of sides) {
     const b = before[side].map((n) => toLatex(n));
@@ -451,6 +445,23 @@ function renderTitle() {
           一手ごとに相手の場の次元を削り、<em>0 次元</em>に追い込んだ者が勝つ。
           計算の責任は、演算した者にある。
         </p>
+
+        <div class="specimen">
+          <div class="specimen-head">
+            <span>初期配置</span>
+            <span class="rule"></span>
+            <span>Initial position — 3 dimensions</span>
+          </div>
+          <div class="specimen-row">
+            ${['1', 'x', 'x^{2}'].map((t) => `<span class="chip">${tex(t)}</span>`).join('')}
+            <span class="specimen-op">${tex('\\xrightarrow{\\nabla}')}</span>
+            <span class="chip muted">${tex('0')}</span>
+            <span class="specimen-note">${tex('\nabla(x^{2}) = 2x')}</span>
+          </div>
+          <div class="specimen-foot">
+            基底が 0・発散・線形従属になると、場から消える。 — 全 61 枚 / 互いに 7 枚を引いて開始
+          </div>
+        </div>
       </div>
 
       <div class="menu">
@@ -585,25 +596,6 @@ function renderCard(card) {
     <span class="math">${tex(def.latex)}</span>
     <span class="name">${name}</span>
   </div>`;
-}
-
-function guideText(p) {
-  if (!p) return '';
-  const op = { add:'基底の追加', nabla:'∇', delta:'△', ddx:'d/dx', int:'∫', mul:'×', div:'÷', lim:'lim', sqrt:'√', inv:'f⁻¹', log:'log' }[p.op];
-  const step = {
-    add: 'どちらの場に足すか選ぶ',
-    nabla: '作用させる場を選ぶ',
-    delta: '作用させる場を選ぶ',
-    ddx: '対象の基底を選ぶ',
-    int: '対象の基底を選ぶ',
-    mul: '対象の基底を選ぶ',
-    div: '対象の基底を選ぶ',
-    lim: '対象の基底を選ぶ',
-    sqrt: '対象の基底を選ぶ',
-    inv: '対象の基底を選ぶ',
-    log: '対象の基底を選ぶ',
-  }[p.op];
-  return `${op} — ${step}`;
 }
 
 function renderTray() {
