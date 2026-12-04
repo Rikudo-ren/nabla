@@ -104,7 +104,15 @@ function simpNode(n) {
     case 'log': return simpLog(simpNode(n.a));
     case 'sqrt': return simpSqrt(simpNode(n.a));
     case 'abs': return simpAbs(simpNode(n.a));
-    case 'inv': return n;
+    case 'inv': {
+      // 逆関数が初等関数で書けるなら展開する（(x³)⁻¹ のような表示を残さない）
+      const inner = simpNode(n.f);
+      if (!containsInv(inner)) {
+        const r = makeInverse(inner);
+        if (r.kind === 'ok') return r.node;
+      }
+      return { t: 'inv', f: inner };
+    }
     default: return n;
   }
 }
@@ -152,7 +160,33 @@ function simpAdd(a, b) {
     const nn = scaled(nodes[i].node, nodes[i].k);
     out = { t: 'add', a: out, b: nn };
   }
+  return normalizeSumDisplay(out);
+}
+
+// 先頭が負で定数項が正のときは定数項を先頭に置く（-x+1 → 1-x）
+function normalizeSumDisplay(n) {
+  if (!n || n.t !== 'add') return n;
+  const terms = asTermList(n);
+  const leadNeg = isNegativeTerm(terms[0]);
+  const lastConstPos = (() => {
+    const t = terms[terms.length - 1];
+    return t.t === 'c' && t.v > 0;
+  })();
+  if (!leadNeg || !lastConstPos) return n;
+  const reordered = [terms[terms.length - 1], ...terms.slice(0, -1)];
+  let out = reordered[0];
+  for (let i = 1; i < reordered.length; i++) out = { t: 'add', a: out, b: reordered[i] };
   return out;
+}
+function isNegativeTerm(t) {
+  if (!t) return false;
+  if (t.t === 'neg') return true;
+  if (t.t === 'c') return t.v < 0;
+  if (t.t === 'mul') {
+    const fs = asFactorList(t);
+    return fs.some((f) => f.t === 'c' && f.v < 0);
+  }
+  return false;
 }
 
 // k·node（k は有理数）
@@ -445,6 +479,21 @@ function polyTrim(p) {
   return out;
 }
 function polyDeg(p) { return polyTrim(p).length - 1; }
+// 多項式の係数を整数にスケールする（約分で係数が変わらないように）
+function polyScaleToInt(p) {
+  let k = 1;
+  for (const v of p) {
+    if (Math.abs(v) < 1e-12) continue;
+    const r = rat(v);
+    if (!r) return { poly: p, k: 1 };
+    k = lcmInt(k, r.d);
+  }
+  let out = p.map((v) => Math.round(v * k * 1e9) / 1e9);
+  const g = polyGcdInt(out);
+  if (g > 1) { out = out.map((v) => v / g); k = k / g; }
+  return { poly: out, k };
+}
+function lcmInt(a, b) { return (a * b) / gcd(a, b); }
 function polyGcdInt(p) {
   let g = 0;
   for (const v of p) {
@@ -458,10 +507,10 @@ function polySubtractScaled(rem, factor, degShift) {
   for (let i = 0; i < factor.length; i++) rem[i + degShift] -= factor[i];
 }
 function polyDivide(numNode, denNode) {
-  let N = toPoly(numNode), D = toPoly(denNode);
-  if (!N || !D) return null;
-  const gN = polyGcdInt(N); if (gN > 1) N = N.map((v) => v / gN);
-  const gD = polyGcdInt(D); if (gD > 1) D = D.map((v) => v / gD);
+  const N0 = toPoly(numNode), D0 = toPoly(denNode);
+  if (!N0 || !D0) return null;
+  const sc = polyScaleToInt(N0), sd = polyScaleToInt(D0);
+  let N = sc.poly, D = sd.poly;
   const dn = polyDeg(D);
   if (dn < 1) return null;          // 分母が定数 → 指数エンジンに任せる
   if (polyDeg(N) < dn) return null; // 割れない
@@ -477,7 +526,8 @@ function polyDivide(numNode, denNode) {
     if (rem.length === 1 && Math.abs(rem[0]) < 1e-9) { rem = [0]; break; }
   }
   if (Math.abs(rem[0]) > 1e-9 || polyDeg(rem) > 0) return null; // 割り切れない
-  return polyToNode(polyTrim(quot));
+  // N/D = (N_int/kN)/(D_int/kD) = (kD/kN)·quot
+  return polyToNode(polyTrim(quot).map((v) => v * (sd.k / sc.k)));
 }
 // 多項式の係数をそのまま積む（simpDiv を再帰的に呼ばない）
 function scaledRaw(node, k) {
@@ -622,14 +672,34 @@ function simpExp(a) {
   if (isNum(a)) { const v = Math.exp(a.v); if (Number.isFinite(v)) return C(round15(v)); }
   if (a.t === 'log') return simpNode(a.a);
   if (a.t === 'neg') return { t: 'exp', a };
+  // e^{x·log b} = b^x（底の変換）
+  const factors = asFactorList(a);
+  if (factors.length > 1) {
+    const i = factors.findIndex((f) => f.t === 'log' && isNum(f.a) && f.a.v > 0 && Math.abs(f.a.v - 1) > 1e-12);
+    if (i >= 0) {
+      const rest = factors.filter((_, j) => j !== i);
+      let deg = rest[0];
+      for (let j = 1; j < rest.length; j++) deg = simpMul(deg, rest[j]);
+      return simpPow(C(round15(factors[i].a.v)), simpNode(deg));
+    }
+  }
   return { t: 'exp', a };
 }
 function simpLog(a) {
   if (isOne(a)) return C(0);
   if (isNum(a)) {
     const v = Math.log(a.v);
-    if (Number.isFinite(v)) return C(round15(v));
+    if (!Number.isFinite(v)) return { t: 'log', a };
+    // 整数・簡単な分数になる場合のみ数値化（log 2 などは記号のまま残す）
+    const nice = roundNice(v);
+    if (Math.abs(v - nice) < 1e-9) return C(round15(v));
     return { t: 'log', a };
+  }
+  if (a.t === 'exp') return simpNode(a.a);
+  if (a.t === 'pow' && isNum(a.b) && isNum(a.a) && a.a.v > 0) return simpMul(a.b, simpLog(a.a));
+  if (a.t === 'mul') {
+    const r = splitCoeff(a);
+    if (r.k > 0 && r.k !== 1) return simpAdd(C(round15(Math.log(r.k))), simpLog(r.rest));
   }
   if (a.t === 'exp') return simpNode(a.a);
   if (a.t === 'pow' && isNum(a.b) && isNum(a.a) && a.a.v > 0) return simpMul(a.b, simpLog(a.a));
@@ -716,7 +786,16 @@ export function evalN(n, x) {
       case 'add': return evalN(n.a, x) + evalN(n.b, x);
       case 'mul': return evalN(n.a, x) * evalN(n.b, x);
       case 'div': return evalN(n.a, x) / evalN(n.b, x);
-      case 'pow': return Math.pow(evalN(n.a, x), evalN(n.b, x));
+      case 'pow': {
+        const b = evalN(n.a, x), e = evalN(n.b, x);
+        if (b < 0 && Number.isFinite(e) && Math.abs(e) < 1) {
+          // 有理数指数 1/q（q 奇数）は実数の奇数乗根として評価する
+          const r = rat(e);
+          if (r && r.n === 1 && r.d % 2 === 1) return -Math.pow(-b, e);
+          if (r && r.n === -1 && r.d % 2 === 1) return -Math.pow(-b, e);
+        }
+        return Math.pow(b, e);
+      }
       case 'exp': return Math.exp(evalN(n.a, x));
       case 'sin': return Math.sin(evalN(n.a, x));
       case 'cos': return Math.cos(evalN(n.a, x));
@@ -784,6 +863,9 @@ export function monotonicDir(f) {
     const h = 1e-5;
     const fp = evalN(f, x + h), fm = evalN(f, x - h);
     if (!Number.isFinite(fp) || !Number.isFinite(fm)) continue;
+    // 不連続点の近傍（|f| が発散）は単調性の判定に使わない
+    if (Math.abs(fp) > 1e4 || Math.abs(fm) > 1e4) continue;
+    if (Math.abs(evalN(f, x)) > 1e4) continue;
     const d = (fp - fm) / (2 * h);
     if (d > 1e-9) pos++; else if (d < -1e-9) negS++;
   }
@@ -820,9 +902,13 @@ function powLatex(n) {
   if (n.b.t === 'c' && !Number.isInteger(n.b.v)) {
     const r = rat(n.b.v);
     if (r && r.d !== 1) {
-      const e = r.n < 0 ? -r.n : r.n;
-      const inner = plain ? `${base}^{\\frac{${e}}{${r.d}}}` : `\\left(${base}\\right)^{\\frac{${e}}{${r.d}}}`;
-      return r.n < 0 ? `\\frac{1}{${inner}}` : inner;
+      const sign = r.n < 0 ? -1 : 1;
+      const e = Math.abs(r.n);
+      let inner;
+      if (e === 1) inner = r.d === 2 ? `\\sqrt{${base}}` : `\\sqrt[${r.d}]{${base}}`;
+      else if (r.d === 2) inner = plain ? `${base}^{\\frac{${e}}{2}}` : `\\left(${base}\\right)^{\\frac{${e}}{2}}`;
+      else inner = `\\left(\\sqrt[${r.d}]{${base}}\\right)^{${e}}`;
+      return sign < 0 ? `\\frac{1}{${inner}}` : inner;
     }
   }
   if (n.b.t === 'c' && n.b.v === -1) return `\\frac{1}{${base}}`;
@@ -920,7 +1006,8 @@ export function toLatex(n) {
     case 'add': return addLatex(n);
     case 'mul': return mulLatex(n);
     case 'div': {
-      const num = n.a.t === 'add' ? `\\left(${toLatex(n.a)}\\right)` : toLatex(n.a);
+      const numNode = n.a;
+      const num = isCompound(numNode) && numNode.t !== 'add' ? `\\left(${toLatex(numNode)}\\right)` : toLatex(numNode);
       const den = n.b.t === 'add' ? `\\left(${toLatex(n.b)}\\right)` : toLatex(n.b);
       return `\\frac{${num}}{${den}}`;
     }
@@ -1258,6 +1345,12 @@ export function isConstFunc(n) {
   if (vals.length < 3) return false;
   return vals.every(v => Math.abs(v - vals[0]) < 1e-9);
 }
+function containsInv(n) {
+  if (!n || typeof n !== 'object') return false;
+  if (n.t === 'inv') return true;
+  return Object.values(n).some((v) => v && typeof v === 'object' && containsInv(v));
+}
+
 function containsVar(n) {
   if (!n) return false;
   if (n.t === 'x') return true;
@@ -1572,30 +1665,148 @@ function roundNice(v) {
   return Math.round(v * 10000) / 10000;
 }
 
-// 逆関数を構築（単純形は正確に、それ以外は inv ノード）
+// 逆関数を構築する。f(x)=y を初等関数の範囲で y について解く。
+//   n … 元の式（変数 x） / 返り値は変数 y で書かれた逆関数
+function solveFor(n, rhs) {
+  if (key(n) === 'x') return rhs;
+  if (!containsVar(n)) return null; // x を含まない
+  switch (n.t) {
+    case 'neg':
+      return solveFor(n.a, neg(rhs));
+    case 'add': {
+      const aHas = containsVar(n.a), bHas = containsVar(n.b);
+      if (aHas && !bHas) return solveFor(n.a, sub(rhs, n.b));
+      if (!aHas && bHas) return solveFor(n.b, sub(rhs, n.a));
+      return null;
+    }
+    case 'mul': {
+      const aHas = containsVar(n.a), bHas = containsVar(n.b);
+      if (aHas && !bHas) return solveFor(n.a, div(rhs, n.b));
+      if (!aHas && bHas) return solveFor(n.b, div(rhs, n.a));
+      return null;
+    }
+    case 'div': {
+      const aHas = containsVar(n.a), bHas = containsVar(n.b);
+      if (aHas && !bHas) return solveFor(n.a, mul(rhs, n.b));       // 分子に x
+      if (!aHas && bHas) return solveFor(n.b, div(n.a, rhs));       // 分母に x: a/b=y → b=a/y
+      // 両側に x（x/(x+1) など）
+      const N = toPoly(n.a), D = toPoly(n.b);
+      if (!N || !D || D.length < 2) return null;
+      // 一次分数式 (a x + b)/(c x + d) は x = (b - d y)/(c y - a) で解ける
+      if (polyDeg(N) <= 1 && polyDeg(D) <= 1) {
+        const a = N.length > 1 ? N[1] : 0, b = N[0] || 0;
+        const c = D.length > 1 ? D[1] : 0, d = D[0] || 0;
+        if (Math.abs(c) > 1e-12) {
+          // x = (d·y − b)/(a − c·y)
+          const num = sub(mul(rhs, C(d)), C(b));
+          const den = sub(C(a), mul(rhs, C(c)));
+          return div(num, den);
+        }
+      }
+      // それ以外は多項式除算で分解してから解く
+      const q = polyGuardedDivide(N, D);
+      if (!q) return null;
+      const qn = polyToNode(q.quot);   // 整式部分
+      const rn = polyToNode(q.rem);    // 余り
+      // n = qn + rn/D → rn/D = y - qn
+      return solveForDiv(divRaw(rn, n.b), sub(rhs, qn));
+    }
+    case 'exp':
+      return solveFor(n.a, logN(rhs));
+    case 'log':
+      return solveFor(n.a, expN(rhs));
+    case 'sqrt':
+      return solveFor(n.a, pow(rhs, C(2)));
+    case 'pow': {
+      const baseHas = containsVar(n.a), expHas = containsVar(n.b);
+      if (baseHas && !expHas) {
+        // x^n = y → x = y^{1/n}（n乗根）
+        if (isNum(n.b) && n.b.v !== 0) return solveFor(n.a, pow(rhs, C(round15(1 / n.b.v))));
+        // 一般の指数（x^{g(y)} など）は指数関数に帰着できないので不可
+        return null;
+      }
+      if (!baseHas && expHas) {
+        // a^x = y → x = log_a y（底が正の定数のときのみ）
+        const b = evalN(n.a, 0);
+        if (Number.isFinite(b) && b > 0 && Math.abs(b - 1) > 1e-12) {
+          return solveFor(n.b, div(logN(rhs), logN(n.a)));
+        }
+        return null;
+      }
+      return null;
+    }
+    case 'inv': {
+      // f⁻¹(x) = y ⇔ f(y) = x
+      return solveFor(n.f, div(C(1), rhs));
+    }
+    default:
+      return null;
+  }
+}
+
+// a/b = rhs を x について解く（分母に x がある場合も含む）
+function solveForDiv(fr, rhs) {
+  const aHas = containsVar(fr.a), bHas = containsVar(fr.b);
+  if (aHas && !bHas) return solveFor(fr.a, mul(rhs, fr.b));
+  if (!aHas && bHas) return solveFor(fr.b, div(fr.a, rhs));
+  return null;
+}
+
+// 多項式除算（余り付き）: N = quot·D + rem
+function polyGuardedDivide(N0, D0) {
+  const sc = polyScaleToInt(N0), sd = polyScaleToInt(D0);
+  let N = sc.poly, D = sd.poly;
+  // N/D = (N_int/kN) / (D_int/kD) = (kD/kN)·(N_int/D_int)
+  const factor = sd.k / sc.k;
+  const dn = polyDeg(D);
+  if (dn < 1) return null;
+  const lead = D[dn];
+  let rem = [...N];
+  const quot = new Array(Math.max(1, polyDeg(N) - dn + 1)).fill(0);
+  for (let guard = 0; guard < 40; guard++) {
+    const d = polyDeg(rem);
+    if (d < dn) break;
+    const c = rem[d] / lead;
+    if (!Number.isFinite(c) || Math.abs(c) < 1e-12) break;
+    quot[d - dn] += c;
+    for (let i = 0; i <= dn; i++) rem[d - dn + i] -= c * D[i];
+    rem = polyTrim(rem);
+  }
+  rem = polyTrim(rem);
+  if (polyDeg(rem) >= dn) return null;
+  return { quot: polyTrim(quot).map((v) => v * factor), rem: polyTrim(rem).map((v) => v * factor) };
+}
+
+// 構成した逆関数の数値検証: g(y) を f に通すと y に戻るか
+function verifyInverse(f, g) {
+  let ok = 0;
+  for (const x0 of [-4, -3, -2, -1.3, -0.7, -0.3, 0.3, 0.7, 1.3, 2, 3, 4]) {
+    const y = evalN(f, x0);
+    if (!Number.isFinite(y)) continue;
+    if (Math.abs(y) > 1e6) continue;
+    const back = evalN(g, y);
+    if (!Number.isFinite(back)) continue;
+    if (Math.abs(back - x0) > 1e-6 * Math.max(1, Math.abs(x0))) return false;
+    ok++;
+  }
+  return ok >= 4;
+}
+
 export function makeInverse(n) {
+  if (n.t === 'c') return { kind: 'foul', reason: '定数関数に逆関数は存在しません' };
+  if (key(n) === 'x') return { kind: 'ok', node: X() };
+  // 1) 初等関数の範囲で解けるか
+  const sol = solveFor(n, X());
+  if (sol) {
+    // 初等関数の範囲で解けたら、単調性と数値の両方で確認してから採用する
+    const g = simp(sol);
+    const dir = monotonicDir(n);
+    if ((dir === 1 || dir === -1) && verifyInverse(n, g)) return { kind: 'ok', node: g };
+  }
+  // 2) 解けない → 単調性の理由を返す
   const chk = inverseFoul(n);
   if (chk.foul) return { kind: 'foul', reason: chk.reason };
-  // 単純形
-  if (key(n) === 'x') return { kind: 'ok', node: X() };
-  if (n.t === 'exp' && key(n.a) === 'x') return { kind: 'ok', node: logN(X()) };
-  if (n.t === 'exp') {
-    const k = linCoeff(n.a);
-    if (k !== null) return { kind: 'ok', node: div(logN(X()), C(k)) };
-  }
-  const k = linCoeff(n);
-  if (k !== null && k !== 0) return { kind: 'ok', node: div(X(), C(k)) };
-  // 1/x
-  if (n.t === 'div' && n.a.t === 'c' && n.a.v === 1 && key(n.b) === 'x') return { kind: 'ok', node: div(C(1), X()) };
-  // 線形 ax+b
-  if (n.t === 'add') {
-    // a = k*x + b ?
-    const ka = linCoeff(n.a);
-    if (ka !== null && n.b.t === 'c') return { kind: 'ok', node: div(sub(X(), n.b), C(ka)) };
-    const kb = linCoeff(n.b);
-    if (kb !== null && n.a.t === 'c') return { kind: 'ok', node: div(sub(X(), n.a), C(kb)) };
-  }
-  return { kind: 'ok', node: invN(n) };
+  return { kind: 'foul', reason: '逆関数を初等的な式で表せません（この形は解けない）' };
 }
 
 // 関数カードから AST を作る
