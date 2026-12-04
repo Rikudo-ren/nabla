@@ -456,7 +456,7 @@ function renderTitle() {
             ${['1', 'x', 'x^{2}'].map((t) => `<span class="chip">${tex(t)}</span>`).join('')}
             <span class="specimen-op">${tex('\\overset{\\nabla}{\\longrightarrow}')}</span>
             <span class="chip muted">${tex('0')}</span>
-            <span class="specimen-note">${tex('\nabla(x^{2}) = 2x')}</span>
+            <span class="specimen-note">${tex('\\nabla(x^{2})=2x')}</span>
           </div>
           <div class="specimen-foot">
             基底が 0・発散・線形従属になると、場から消える。 — 全 61 枚 / 互いに 7 枚を引いて開始
